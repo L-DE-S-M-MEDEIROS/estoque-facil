@@ -242,6 +242,16 @@ class InventoryDatabaseTests(unittest.TestCase):
         self.assertGreater(batch_id, 0)
         self.assertEqual(self.db.stock(product_id), 7)
 
+    def test_sales_list_cannot_deduct_stock_twice(self):
+        product_id = self.create_product()
+        today = date.today().isoformat()
+        args = ("saida", [(product_id, 3)], today, "Lista TikTok", "Teste")
+        self.db.add_movement_batch(*args, sales_list_identity="tiktok:example")
+        self.assertTrue(self.db.sales_list_already_saved("tiktok:example"))
+        with self.assertRaisesRegex(ValueError, "já teve a baixa"):
+            self.db.add_movement_batch(*args, sales_list_identity="tiktok:example")
+        self.assertEqual(self.db.stock(product_id), -3)
+
     def test_kit_helpers_match_only_the_same_family_color_and_variation(self):
         selected = {"id": 5, "group_name": "FITA 5 PEÇAS", "name": "VERDE", "variant": "LISO"}
         products = [

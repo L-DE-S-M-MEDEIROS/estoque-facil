@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import unicodedata
@@ -124,12 +125,59 @@ def _is_mercado_livre_list_page(text: str) -> bool:
     return "produtos" in normalized and "sku:" in normalized and "quantidade:" in normalized
 
 
+def parse_tiktok_words(words: list[dict]) -> list[tuple[str, SalesListItem]]:
+    """Read Seller SKU continuations between rows anchored by Order ID."""
+    for header in words:
+        if normalize_sku_key(header["text"]) != "seller":
+            continue
+        line = sorted(
+            (word for word in words if abs(word["top"] - header["top"]) <= 3 and word["x0"] >= header["x0"]),
+            key=lambda word: word["x0"],
+        )
+        if [normalize_sku_key(word["text"]) for word in line] == ["seller", "sku", "qty", "order", "id"]:
+            break
+    else:
+        raise SalesListError("Cabeçalho Seller SKU, Qty e Order ID não encontrado na lista TikTok Shop.")
+
+    seller, _, qty, order, _ = line
+    body = [word for word in words if word["top"] > seller["top"] + 3]
+    rows = sorted(
+        (word for word in body if abs(word["x0"] - order["x0"]) <= 4 and re.fullmatch(r"\d+", word["text"])),
+        key=lambda word: word["top"],
+    )
+    quantities = [word for word in body if abs(word["x0"] - qty["x0"]) <= 5]
+    if not rows or len(rows) != len(quantities):
+        raise SalesListError("Não foi possível conferir os pedidos e suas quantidades na lista TikTok Shop.")
+
+    results = []
+    for index, row in enumerate(rows):
+        start = row["top"] - 3
+        end = rows[index + 1]["top"] - 3 if index + 1 < len(rows) else math.inf
+        quantity = [word["text"] for word in quantities if abs(word["top"] - row["top"]) <= 3]
+        if len(quantity) != 1 or not re.fullmatch(r"\d+", quantity[0]):
+            raise SalesListError(f"QTY inválida no pedido {row['text']}.")
+        sku_words = sorted(
+            (word for word in body if start <= word["top"] < end and seller["x0"] - 2 <= word["x0"] < qty["x0"] - 5),
+            key=lambda word: (round(word["top"], 1), word["x0"]),
+        )
+        sku = " ".join(word["text"] for word in sku_words)
+        if not sku:
+            raise SalesListError(f"Seller SKU vazio no pedido {row['text']}. Confira a lista antes da baixa.")
+        results.append((row["text"], SalesListItem(sku, _quantity(quantity[0]))))
+    return results
+
+
 def read_sales_list(path: Path | str, source: str) -> list[SalesListItem]:
+    return read_sales_list_details(path, source)[0]
+
+
+def read_sales_list_details(path: Path | str, source: str) -> tuple[list[SalesListItem], str | None]:
     pdf_path = Path(path)
     if pdf_path.suffix.lower() != ".pdf":
         raise SalesListError("Selecione um arquivo PDF.")
-    if source not in ("shopee", "mercado_livre"):
+    if source not in ("shopee", "mercado_livre", "tiktok"):
         raise SalesListError("Tipo de lista não reconhecido.")
+    identity = None
     try:
         with pdfplumber.open(pdf_path) as pdf:
             if not pdf.pages:
@@ -139,6 +187,15 @@ def read_sales_list(path: Path | str, source: str) -> list[SalesListItem]:
                 for page in pdf.pages:
                     words = page.extract_words(x_tolerance=2, y_tolerance=3, keep_blank_chars=False)
                     parsed.extend(parse_shopee_words(words, float(page.width), float(page.height)))
+            elif source == "tiktok":
+                rows = [
+                    row
+                    for page in pdf.pages
+                    for row in parse_tiktok_words(page.extract_words(x_tolerance=2, y_tolerance=3))
+                ]
+                parsed = [item for _, item in rows]
+                orders = ",".join(sorted({order_id for order_id, _ in rows}))
+                identity = "tiktok:" + hashlib.sha256(orders.encode("ascii")).hexdigest()
             else:
                 selected_pages = []
                 for page in reversed(pdf.pages[-4:]):
@@ -159,4 +216,4 @@ def read_sales_list(path: Path | str, source: str) -> list[SalesListItem]:
     if not results:
         label = "Shopee" if source == "shopee" else "Mercado Livre"
         raise SalesListError(f"Nenhum par de SKU e quantidade foi encontrado no formato {label}.")
-    return results
+    return results, identity

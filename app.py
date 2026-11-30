@@ -35,11 +35,11 @@ from cloud_sync import CloudSync, CloudSyncError
 from database_utils import configure_database_connection, database_integrity_errors, has_pending_sync, initialize_sync_tracking, normalize_identity_text
 from local_state import LocalCloudSession, LocalPreferences, LocalSimulationDraft, read_json_object
 from stock_print_selection import StockPrintSelection
-from sales_list_import import SalesListError, normalize_sku_key, read_sales_list
+from sales_list_import import SalesListError, normalize_sku_key, read_sales_list_details
 from updater import UpdateError, check_for_update, download_update, run_update_helper, schedule_update_cleanup, start_update_install
 
 APP_NAME = "ESTOQUE BOLSAS BABY"
-APP_VERSION = "1.2.23"
+APP_VERSION = "1.2.24"
 GITHUB_REPO = "L-DE-S-M-MEDEIROS/estoque-facil"
 GOOGLE_SHEETS_URL = "https://docs.google.com/spreadsheets/d/1eXMlyvFpO_-MkD8oaux1NrlupqR-ECNyEZS1XSgJIiY/edit?usp=sharing"
 SEARCH_RESULT_LIMIT = 18
@@ -708,6 +708,10 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_sku_mapping_products_product ON sku_mapping_products(product_id);
             CREATE INDEX IF NOT EXISTS idx_monthly_stock_counts_month ON monthly_stock_counts(count_month);
         """)
+        batch_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(movement_batches)")}
+        if "sales_list_identity" not in batch_columns:
+            self.db.execute("ALTER TABLE movement_batches ADD COLUMN sales_list_identity TEXT")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_sales_list_identity ON movement_batches(sales_list_identity)")
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(products)")}
         if "group_name" not in columns:
             self.db.execute("ALTER TABLE products ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
@@ -1336,7 +1340,12 @@ class Database:
                 balance += quantity
             self.db.execute("UPDATE movements SET quantity=?,resulting_stock=? WHERE id=?", (quantity, balance, row["id"]))
 
-    def add_movement_batch(self, operation: int | str, items: list[tuple[int, float]], movement_date: str, reason: str, performed_by: str) -> int:
+    def sales_list_already_saved(self, identity: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM movement_batches WHERE sales_list_identity=?", (identity,)
+        ).fetchone() is not None
+
+    def add_movement_batch(self, operation: int | str, items: list[tuple[int, float]], movement_date: str, reason: str, performed_by: str, *, sales_list_identity: str | None = None) -> int:
         definition, kind = self._resolve_operation(operation)
         internal_inventory = str(operation) == "inventario" and definition["legacy_type"] == "inventario"
         if not definition["active"] and not internal_inventory:
@@ -1359,8 +1368,15 @@ class Database:
             created_time += timedelta(microseconds=1)
             created_at = created_time.isoformat(timespec="microseconds")
         with self.db:
-            batch = self.db.execute("""INSERT INTO movement_batches(operation_id,movement_date,reason,performed_by,created_at)
-                VALUES(?,?,?,?,?)""", (definition["id"], movement_date, reason.strip(), responsible, created_at))
+            if sales_list_identity and kind != "saida":
+                raise ValueError("Escolha uma operação de saída para salvar a baixa da lista.")
+            try:
+                batch = self.db.execute("""INSERT INTO movement_batches(operation_id,movement_date,reason,performed_by,created_at,sales_list_identity)
+                    VALUES(?,?,?,?,?,?)""", (definition["id"], movement_date, reason.strip(), responsible, created_at, sales_list_identity))
+            except sqlite3.IntegrityError as error:
+                if sales_list_identity and self.sales_list_already_saved(sales_list_identity):
+                    raise ValueError("Esta lista já teve a baixa registrada.") from error
+                raise
             batch_id = int(batch.lastrowid)
             for index, (product_id, informed) in enumerate(items):
                 item_created_at = f"{created_at}-{index:04d}"
@@ -3688,6 +3704,7 @@ class EstoqueApp(ctk.CTk):
         sales_actions=ctk.CTkFrame(sales_import,fg_color="transparent");sales_actions.pack(fill="x",padx=20,pady=(0,16))
         ctk.CTkButton(sales_actions,text="Importar Lista Shopee",image=self.icons["upload"],height=40,fg_color=COLORS["accent"],hover_color=COLORS["accent_hover"],command=lambda:self.import_sales_list("shopee")).pack(side="left",padx=(0,8))
         ctk.CTkButton(sales_actions,text="Importar Lista Mercado Livre",image=self.icons["upload"],height=40,fg_color=COLORS["surface_alt"],hover_color=COLORS["surface_hover"],text_color=COLORS["text"],command=lambda:self.import_sales_list("mercado_livre")).pack(side="left")
+        ctk.CTkButton(sales_actions,text="Importar Lista TikTok Shop",image=self.icons["upload"],height=40,fg_color=COLORS["surface_alt"],hover_color=COLORS["surface_hover"],text_color=COLORS["text"],command=lambda:self.import_sales_list("tiktok")).pack(side="left",padx=(8,0))
 
         composer = Card(self.movement_new_panel)
         composer.pack(fill="x", pady=(0, 16))
@@ -3821,12 +3838,14 @@ class EstoqueApp(ctk.CTk):
         except (AttributeError, tk.TclError):pass
 
     def import_sales_list(self, source: str):
-        labels={"shopee":"Shopee","mercado_livre":"Mercado Livre"};source_label=labels[source]
+        labels={"shopee":"Shopee","mercado_livre":"Mercado Livre","tiktok":"TikTok Shop"};source_label=labels[source]
         if not self.db.products():messagebox.showwarning(APP_NAME,"Cadastre pelo menos um produto antes de importar uma lista.",parent=self);return
         selected=filedialog.askopenfilename(parent=self,title=f"Selecionar Lista {source_label}",filetypes=[("Arquivo PDF","*.pdf")])
         if not selected:return
-        try:items=read_sales_list(Path(selected),source)
+        try:items,identity=read_sales_list_details(Path(selected),source)
         except SalesListError as error:messagebox.showerror(APP_NAME,str(error),parent=self);return
+        if identity and self.db.sales_list_already_saved(identity):
+            messagebox.showwarning(APP_NAME,"Esta lista já teve a baixa registrada.",parent=self);return
 
         for index,item in enumerate(items,1):
             mapping=self.db.sku_mapping_for(item.sku);products=self.db.sku_mapping_products(int(mapping["id"])) if mapping else []
@@ -3846,6 +3865,8 @@ class EstoqueApp(ctk.CTk):
             outgoing=next((operation for operation in self.db.operations() if operation["effect"]=="negative"),None)
         if not outgoing:messagebox.showwarning(APP_NAME,"Cadastre ou reative uma operação de saída antes de concluir a importação.",parent=self);return
         self.m_operation.set(str(outgoing["name"]));self.on_operation_change()
+        self.editing_batch_id=None
+        self.sales_list_identity=identity
         self.movement_draft=[{"product_id":int(row["product_id"]),"quantity":float(row["quantity"])} for row in review.product_rows]
         self.draft_edit_index=None;self.m_selected_product_id=None;self.m_product.set("");self.m_quantity.set("");self.m_add_button.configure(text="Adicionar")
         self.m_reason.set(f"Lista {source_label} - {Path(selected).name}");self.refresh_draft();self.update_current_stock()
@@ -3976,14 +3997,16 @@ class EstoqueApp(ctk.CTk):
         try:
             movement_date=self.m_date_entry.get_date();items=[(item["product_id"],item["quantity"]) for item in self.movement_draft]
             if editing_batch_id:self.db.update_movement_batch(editing_batch_id,operation_id,items,movement_date.isoformat(),self.m_reason.get().strip(),self.m_user.get())
-            else:self.db.add_movement_batch(operation_id,items,movement_date.isoformat(),self.m_reason.get().strip(),self.m_user.get())
+            else:self.db.add_movement_batch(operation_id,items,movement_date.isoformat(),self.m_reason.get().strip(),self.m_user.get(),sales_list_identity=getattr(self,"sales_list_identity",None))
         except ValueError as error:messagebox.showwarning(APP_NAME,str(error)or"Revise a quantidade e a data.",parent=self);return
         count=len(self.movement_draft);self.editing_batch_id=None;self.movement_draft.clear();self.draft_edit_index=None;self.m_selected_product_id=None;self.m_product.set("");self.m_quantity.set("");self.m_reason.set("");self.m_date_entry.set_date(date.today());self.refresh_draft();self.refresh_all();self.update_current_stock()
+        self.sales_list_identity=None
         if editing_batch_id:self.show_movement_section("history")
         action="atualizada" if editing_batch_id else "registrada"
         self.show_movement_result(f"Movimentação {action} com {count} {'produto' if count==1 else 'produtos'}.")
 
     def cancel_batch_edit(self):
+        self.sales_list_identity=None
         self.editing_batch_id=None;self.movement_draft.clear();self.draft_edit_index=None;self.m_selected_product_id=None
         self.m_product.set("");self.m_quantity.set("");self.m_reason.set("");self.m_date_entry.set_date(date.today());self.m_add_button.configure(text="Adicionar")
         self.refresh_draft();self.update_current_stock()
@@ -3998,6 +4021,7 @@ class EstoqueApp(ctk.CTk):
             operation_name=str(replacement["name"])
             messagebox.showinfo(APP_NAME,f"A operação antiga não está mais ativa. Selecionei “{operation_name}” para você revisar antes de salvar.",parent=self)
         self.editing_batch_id=batch_id;self.m_operation.set(operation_name);self.on_operation_change()
+        self.sales_list_identity=None
         self.movement_draft=[]
         for item in items:
             informed=abs(float(item["quantity"])) if item["type"] in ("entrada","saida") else float(item["informed_quantity"] if item["informed_quantity"] is not None else item["resulting_stock"])

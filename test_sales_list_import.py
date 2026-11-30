@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from sales_list_import import SalesListItem, aggregate_items, parse_mercado_livre_text, parse_shopee_words
+from sales_list_import import SalesListError, SalesListItem, aggregate_items, parse_mercado_livre_text, parse_shopee_words, parse_tiktok_words
 
 
 def word(text, x, top):
@@ -10,6 +10,17 @@ def word(text, x, top):
 
 
 class SalesListParserTests(unittest.TestCase):
+    def test_tiktok_uses_seller_sku_and_never_falls_back_to_sku(self):
+        words = [
+            word("SKU", 280, 10), word("Seller", 341, 10), word("SKU", 370, 10),
+            word("Qty", 408, 10), word("Order", 455, 10), word("ID", 484, 10),
+            word("Interno", 280, 30), word("Príncipe", 342, 30),
+            word("2", 409, 30), word("123", 456, 30), word("Marinho", 342, 42),
+        ]
+        self.assertEqual(parse_tiktok_words(words), [("123", SalesListItem("Príncipe Marinho", 2))])
+        with self.assertRaisesRegex(SalesListError, "Seller SKU vazio"):
+            parse_tiktok_words([item for item in words if item["x0"] != 342])
+
     def test_shopee_uses_imaginary_quantity_to_sku_rows_and_joins_wrapped_sku(self):
         words = [
             word("Produto", 10, 10), word("Qnt", 100, 10), word("Variação", 160, 10), word("SKU", 300, 10),
