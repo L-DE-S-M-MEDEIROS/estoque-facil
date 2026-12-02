@@ -17,9 +17,22 @@ class SalesListParserTests(unittest.TestCase):
             word("Interno", 280, 30), word("Príncipe", 342, 30),
             word("2", 409, 30), word("123", 456, 30), word("Marinho", 342, 42),
         ]
-        self.assertEqual(parse_tiktok_words(words), [("123", SalesListItem("Príncipe Marinho", 2))])
+        self.assertEqual(parse_tiktok_words(words), [(("123",), SalesListItem("Príncipe Marinho", 2))])
         with self.assertRaisesRegex(SalesListError, "Seller SKU vazio"):
             parse_tiktok_words([item for item in words if item["x0"] != 342])
+
+    def test_tiktok_groups_multiple_order_ids_under_one_quantity(self):
+        words = [
+            word("Seller", 341, 10), word("SKU", 370, 10),
+            word("Qty", 408, 10), word("Order", 455, 10), word("ID", 484, 10),
+            word("Estampado", 342, 30), word("2", 409, 30), word("123", 456, 30),
+            word("Bege - Marinho", 342, 42), word("124", 456, 43),
+            word("Safári Verde", 342, 61), word("1", 409, 61), word("125", 456, 61),
+        ]
+        self.assertEqual(parse_tiktok_words(words), [
+            (("123", "124"), SalesListItem("Estampado Bege - Marinho", 2)),
+            (("125",), SalesListItem("Safári Verde", 1)),
+        ])
 
     def test_shopee_uses_imaginary_quantity_to_sku_rows_and_joins_wrapped_sku(self):
         words = [

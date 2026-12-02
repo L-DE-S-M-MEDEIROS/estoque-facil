@@ -125,8 +125,8 @@ def _is_mercado_livre_list_page(text: str) -> bool:
     return "produtos" in normalized and "sku:" in normalized and "quantidade:" in normalized
 
 
-def parse_tiktok_words(words: list[dict]) -> list[tuple[str, SalesListItem]]:
-    """Read Seller SKU continuations between rows anchored by Order ID."""
+def parse_tiktok_words(words: list[dict]) -> list[tuple[tuple[str, ...], SalesListItem]]:
+    """Read each Qty group, which can contain a wrapped SKU and several order IDs."""
     for header in words:
         if normalize_sku_key(header["text"]) != "seller":
             continue
@@ -145,25 +145,31 @@ def parse_tiktok_words(words: list[dict]) -> list[tuple[str, SalesListItem]]:
         (word for word in body if abs(word["x0"] - order["x0"]) <= 4 and re.fullmatch(r"\d+", word["text"])),
         key=lambda word: word["top"],
     )
-    quantities = [word for word in body if abs(word["x0"] - qty["x0"]) <= 5]
-    if not rows or len(rows) != len(quantities):
+    quantities = sorted(
+        (word for word in body if abs(word["x0"] - qty["x0"]) <= 5),
+        key=lambda word: word["top"],
+    )
+    if not rows or not quantities or rows[0]["top"] < quantities[0]["top"] - 3:
         raise SalesListError("Não foi possível conferir os pedidos e suas quantidades na lista TikTok Shop.")
 
     results = []
-    for index, row in enumerate(rows):
-        start = row["top"] - 3
-        end = rows[index + 1]["top"] - 3 if index + 1 < len(rows) else math.inf
-        quantity = [word["text"] for word in quantities if abs(word["top"] - row["top"]) <= 3]
-        if len(quantity) != 1 or not re.fullmatch(r"\d+", quantity[0]):
-            raise SalesListError(f"QTY inválida no pedido {row['text']}.")
+    for index, quantity in enumerate(quantities):
+        start = quantity["top"] - 3
+        end = quantities[index + 1]["top"] - 3 if index + 1 < len(quantities) else math.inf
+        orders = [row for row in rows if start <= row["top"] < end]
+        if not orders or abs(orders[0]["top"] - quantity["top"]) > 3:
+            raise SalesListError("Não foi possível alinhar a QTY com os pedidos na lista TikTok Shop.")
+        order_ids = tuple(row["text"] for row in orders)
+        if not re.fullmatch(r"\d+", quantity["text"]) or int(quantity["text"]) < len(order_ids):
+            raise SalesListError(f"QTY inválida no pedido {order_ids[0]}.")
         sku_words = sorted(
             (word for word in body if start <= word["top"] < end and seller["x0"] - 2 <= word["x0"] < qty["x0"] - 5),
             key=lambda word: (round(word["top"], 1), word["x0"]),
         )
         sku = " ".join(word["text"] for word in sku_words)
         if not sku:
-            raise SalesListError(f"Seller SKU vazio no pedido {row['text']}. Confira a lista antes da baixa.")
-        results.append((row["text"], SalesListItem(sku, _quantity(quantity[0]))))
+            raise SalesListError(f"Seller SKU vazio no pedido {order_ids[0]}. Confira a lista antes da baixa.")
+        results.append((order_ids, SalesListItem(sku, _quantity(quantity["text"]))))
     return results
 
 
@@ -194,7 +200,7 @@ def read_sales_list_details(path: Path | str, source: str) -> tuple[list[SalesLi
                     for row in parse_tiktok_words(page.extract_words(x_tolerance=2, y_tolerance=3))
                 ]
                 parsed = [item for _, item in rows]
-                orders = ",".join(sorted({order_id for order_id, _ in rows}))
+                orders = ",".join(sorted({order_id for order_ids, _ in rows for order_id in order_ids}))
                 identity = "tiktok:" + hashlib.sha256(orders.encode("ascii")).hexdigest()
             else:
                 selected_pages = []
