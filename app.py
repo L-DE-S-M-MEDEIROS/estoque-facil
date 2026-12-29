@@ -39,7 +39,7 @@ from sales_list_import import SalesListError, normalize_sku_key, read_sales_list
 from updater import UpdateError, check_for_update, download_update, run_update_helper, schedule_update_cleanup, start_update_install
 
 APP_NAME = "ESTOQUE BOLSAS BABY"
-APP_VERSION = "1.2.25"
+APP_VERSION = "1.2.26"
 GITHUB_REPO = "L-DE-S-M-MEDEIROS/estoque-facil"
 GOOGLE_SHEETS_URL = "https://docs.google.com/spreadsheets/d/1eXMlyvFpO_-MkD8oaux1NrlupqR-ECNyEZS1XSgJIiY/edit?usp=sharing"
 SEARCH_RESULT_LIMIT = 18
@@ -4297,7 +4297,7 @@ class EstoqueApp(ctk.CTk):
         if kind=="success":
             action=result.get("action")
             self.cloud_sync_error="";self.cloud_sync_confirmed=True
-            if action=="downloaded":self.refresh_all()
+            if action in ("downloaded","uploaded"):self.refresh_all()
             pending=self.cloud_sync_pending or has_pending_sync(self.db.db) or action=="pending" or result.get("pending",False)
             if not silent:
                 messages={"uploaded":"Dados locais enviados ao estoque compartilhado.","downloaded":"Este computador recebeu os dados mais recentes dos outros usuários.","unchanged":"Este computador está sincronizado."}

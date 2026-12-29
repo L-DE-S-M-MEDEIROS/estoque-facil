@@ -13,6 +13,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from sync_merge import SyncConflict, merge_payloads
 
 from database_utils import (
     INVENTORY_TABLES, acknowledge_sync, database_integrity_errors,
@@ -35,6 +36,22 @@ class CloudSyncError(RuntimeError):
 
 class LocalChangesPending(CloudSyncError):
     """A local commit made the remote download decision obsolete."""
+
+
+class RevisionConflict(CloudSyncError):
+    """Firebase rejected a conditional write; never retry its stale body."""
+
+
+class RemoteSnapshot(dict):
+    """Snapshot and the ETag from the very same read (also for a null node)."""
+
+    def __init__(self, snapshot, etag):
+        super().__init__(snapshot or {})
+        self.etag = etag
+
+    @property
+    def snapshot(self):
+        return dict(self) if self else None
 
 
 def _response_error_message(detail: object, *, explicit_only: bool = False) -> str | None:
@@ -173,6 +190,8 @@ class CloudSync:
                 return self._read_response(response)
         except urllib.error.HTTPError as error:
             self._invalidate_remote_cache()
+            if error.code == 412:
+                raise RevisionConflict("O estoque remoto mudou durante o envio.") from error
             if error.code in (408, 425, 429, 500, 502, 503, 504) and retry:
                 time.sleep(0.75)
                 return self._request(path, method=method, body=body, authenticated=authenticated, headers=headers, retry=False, response_headers=response_headers)
@@ -359,19 +378,50 @@ class CloudSync:
     def _finish_sync(self, connection: sqlite3.Connection, payload: dict, snapshot: dict, revision: int) -> bool:
         with connection:
             acknowledge_sync(connection, revision)
+            self._save_baseline(connection, payload)
         self._remember_sync(payload, snapshot)
         pending = has_pending_sync(connection)
         if not pending:
             self.settings.pop("cloud_local_modified_at", None)
         return pending
 
-    def _upload_payload(self, payload: dict, revision: int) -> dict:
+    def _save_baseline(self, connection, payload):
+        connection.execute("CREATE TABLE IF NOT EXISTS cloud_sync_baseline (scope TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+        connection.execute("INSERT OR REPLACE INTO cloud_sync_baseline VALUES (?,?)", (
+            json.dumps(self._remote_scope()), json.dumps(payload, ensure_ascii=False),
+        ))
+
+    def _baseline(self, connection):
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_sync_baseline'").fetchone():
+            return None
+        row = connection.execute("SELECT payload FROM cloud_sync_baseline WHERE scope=?", (json.dumps(self._remote_scope()),)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _conditional_upload(self, connection, payload, remote):
+        write_id = str(uuid.uuid4())
+        with connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS cloud_sync_write_intent (scope TEXT PRIMARY KEY, write_id TEXT NOT NULL, fingerprint TEXT NOT NULL)")
+            connection.execute("INSERT OR REPLACE INTO cloud_sync_write_intent VALUES (?,?,?)", (
+                json.dumps(self._remote_scope()), write_id, self.payload_fingerprint(payload),
+            ))
+        return self._upload_payload(payload, remote, write_id=write_id)
+
+    def _is_own_accepted_write(self, connection, remote, fingerprint):
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_sync_write_intent'").fetchone():
+            return False
+        row = connection.execute("SELECT write_id,fingerprint FROM cloud_sync_write_intent WHERE scope=?", (json.dumps(self._remote_scope()),)).fetchone()
+        return bool(row and row[0] == remote.get("write_id") and row[1] == fingerprint)
+
+    def _upload_payload(self, payload: dict, remote: RemoteSnapshot, *, write_id=None) -> dict:
+        if not remote.etag:
+            raise CloudSyncError("O Firebase não forneceu ETag. Envio bloqueado para preservar o estoque.")
         snapshot = {
             "payload": payload,
-            "revision": max(1, revision),
+            "revision": int(remote.get("revision") or 0) + 1,
             "device_id": self.device_id,
             "updated_by": self.settings["cloud_user_id"],
             "updated_at": datetime.now(timezone.utc).isoformat(),
+            "write_id": write_id or str(uuid.uuid4()),
         }
         response_headers: dict[str, str] = {}
         try:
@@ -380,7 +430,7 @@ class CloudSync:
                 method="PUT",
                 body=snapshot,
                 authenticated=True,
-                headers={"X-Firebase-ETag": "true"},
+                headers={"X-Firebase-ETag": "true", "If-Match": remote.etag},
                 response_headers=response_headers,
             )
         except Exception:
@@ -388,19 +438,15 @@ class CloudSync:
             raise
         snapshot = result if isinstance(result, dict) else snapshot
         self._cache_remote_snapshot(snapshot, response_headers)
-        self._remember_sync(payload, snapshot)
         return snapshot
 
     def upload(self, connection: sqlite3.Connection) -> dict:
-        payload, revision, _pending = self._local_snapshot(connection)
-        remote_revision = self._request(
-            f"/workspaces/{SHARED_WORKSPACE_KEY}/revision.json", authenticated=True
-        )
-        snapshot = self._upload_payload(payload, int(remote_revision or 0) + 1)
-        self._finish_sync(connection, payload, snapshot, revision)
-        return snapshot
+        result = self.synchronize(connection, prefer_local=True)
+        if result.get("pending") or "snapshot" not in result:
+            raise CloudSyncError("Há alterações pendentes. Aguarde a próxima sincronização.")
+        return result["snapshot"]
 
-    def remote_snapshot(self) -> dict | None:
+    def remote_snapshot(self) -> RemoteSnapshot:
         if self._remote_cache_scope != self._remote_scope():
             self._invalidate_remote_cache()
         path = f"/workspaces/{SHARED_WORKSPACE_KEY}.json"
@@ -415,7 +461,7 @@ class CloudSync:
                 if (self._remote_cache_scope == self._remote_scope()
                         and response_headers.get("etag") == self._remote_cache_etag
                         and self._remote_cache_snapshot is not None):
-                    return copy.deepcopy(self._remote_cache_snapshot)
+                    return RemoteSnapshot(copy.deepcopy(self._remote_cache_snapshot), self._remote_cache_etag)
                 self._invalidate_remote_cache()
             result = self._request(
                 path, authenticated=True, headers={"X-Firebase-ETag": "true"},
@@ -423,14 +469,16 @@ class CloudSync:
             )
             if isinstance(result, dict) and result.get("payload"):
                 self._cache_remote_snapshot(result, response_headers)
-                return result
+                return RemoteSnapshot(result, response_headers.get("etag"))
+            if result is not None:
+                raise CloudSyncError("O estoque remoto tem formato inválido. Nenhuma gravação foi feita.")
             self._invalidate_remote_cache()
-            return None
+            return RemoteSnapshot(None, response_headers.get("etag"))
         except Exception:
             self._invalidate_remote_cache()
             raise
 
-    def _download_snapshot(self, connection: sqlite3.Connection, snapshot: dict, *, expected_revision: int | None = None) -> str:
+    def _download_snapshot(self, connection: sqlite3.Connection, snapshot: dict, *, expected_revision: int | None = None, baseline_payload=None) -> str:
         # Imported or rejected data must be read afresh before it can be reused.
         self._invalidate_remote_cache()
         payload = snapshot["payload"]
@@ -510,10 +558,13 @@ class CloudSync:
                     temporary_photo = photos_folder / f".{name}.{uuid.uuid4().hex}.tmp"
                     temporary_photo.write_bytes(contents)
                     temporary_photo.replace(photos_folder / name)
-                acknowledge_sync(connection, get_sync_state(connection)[0])
+                self._save_baseline(connection, baseline_payload if baseline_payload is not None else payload)
+                if baseline_payload is None:
+                    acknowledge_sync(connection, get_sync_state(connection)[0])
         finally:
             connection.execute("PRAGMA foreign_keys=ON")
-        self._remember_sync(payload, snapshot)
+        if baseline_payload is None:
+            self._remember_sync(payload, snapshot)
         return str(snapshot["updated_at"])
 
     def download(self, connection: sqlite3.Connection) -> str:
@@ -528,7 +579,15 @@ class CloudSync:
             raise
 
     def synchronize(self, connection: sqlite3.Connection, prefer_local: bool = False) -> dict:
-        """Keep this device aligned with the single inventory shared by authenticated users."""
+        """Re-read and rebase after each failed compare-and-swap, at most 3 times."""
+        for attempt in range(3):
+            try:
+                return self._synchronize_once(connection, prefer_local, force_write=attempt > 0)
+            except RevisionConflict:
+                self._invalidate_remote_cache()
+        raise CloudSyncError("Conflito: o estoque mudou em três tentativas. Alterações locais continuam pendentes; tente sincronizar novamente.")
+
+    def _synchronize_once(self, connection, prefer_local=False, *, force_write=False):
         local_payload, local_revision, local_pending = self._local_snapshot(connection)
         local_fingerprint = self.payload_fingerprint(local_payload)
         remote = self.remote_snapshot()
@@ -537,8 +596,8 @@ class CloudSync:
         if get_sync_state(connection)[0] != local_revision:
             return {"action": "pending", "pending": True}
 
-        def upload_payload(revision: int) -> dict:
-            snapshot = self._upload_payload(local_payload, revision)
+        def upload_payload() -> dict:
+            snapshot = self._conditional_upload(connection, local_payload, remote)
             pending = self._finish_sync(connection, local_payload, snapshot, local_revision)
             return {"action": "uploaded", "snapshot": snapshot, "pending": pending}
 
@@ -553,8 +612,11 @@ class CloudSync:
             return {"action": "downloaded", "updated_at": updated_at, "snapshot": remote,
                     "pending": has_pending_sync(connection)}
 
-        if remote is None:
-            return upload_payload(1)
+        if not remote:
+            baseline = self._baseline(connection)
+            if baseline and self.payload_has_user_data(baseline):
+                raise CloudSyncError("Conflito: o estoque remoto foi removido. A cópia local foi preservada.")
+            return upload_payload()
 
         remote_payload = remote.get("payload") or {}
         if remote_payload.get("format") != 1:
@@ -562,23 +624,51 @@ class CloudSync:
             raise CloudSyncError("A cópia compartilhada usa um formato incompatível.")
         remote_fingerprint = self.payload_fingerprint(remote_payload)
         last_fingerprint = str(self.settings.get("cloud_last_fingerprint") or "")
-        remote_revision = int(remote.get("revision") or 1)
 
         if local_fingerprint == remote_fingerprint:
+            if local_pending or force_write:
+                baseline = self._baseline(connection)
+                if not self._is_own_accepted_write(connection, remote, local_fingerprint):
+                    if baseline is not None:
+                        try:
+                            merge_payloads(baseline, local_payload, remote_payload)
+                        except SyncConflict as error:
+                            raise CloudSyncError(f"Conflito de sincronização: {error} Alterações locais continuam pendentes.") from error
+                    elif last_fingerprint != remote_fingerprint:
+                        raise CloudSyncError("Conflito: cópias iguais sem base comum nem confirmação deste envio. Alterações continuam pendentes.")
+                return upload_payload()
             pending = self._finish_sync(connection, remote_payload, remote, local_revision)
             return {"action": "unchanged", "snapshot": remote, "pending": pending}
-        if local_pending or (prefer_local and self.payload_has_user_data(local_payload)):
-            return upload_payload(remote_revision + 1)
         if not self.payload_has_user_data(local_payload) and self.payload_has_user_data(remote_payload):
+            if local_pending:
+                raise CloudSyncError("Conflito: a cópia local foi esvaziada. Os dados remotos foram preservados.")
             return download_snapshot()
-        if last_fingerprint:
-            if local_fingerprint == last_fingerprint:
-                return download_snapshot()
-            if remote_fingerprint == last_fingerprint:
-                return upload_payload(remote_revision + 1)
-
-        local_modified = str(self.settings.get("cloud_local_modified_at") or "")
-        remote_modified = str(remote.get("updated_at") or "")
-        if remote_modified and (not local_modified or remote_modified >= local_modified):
+        if not local_pending and not prefer_local:
             return download_snapshot()
-        return upload_payload(remote_revision + 1)
+        baseline = self._baseline(connection)
+        if baseline is None:
+            # Existing installations have only a fingerprint. It can prove an
+            # unchanged remote, but cannot reconstruct an old common ancestor.
+            if last_fingerprint == remote_fingerprint:
+                return upload_payload()
+            raise CloudSyncError("Conflito: não há base comum para fundir esta cópia local com a nuvem. Nenhum dado foi descartado. Faça backup e revise as diferenças.")
+        if self.payload_fingerprint(baseline) == remote_fingerprint:
+            return upload_payload()
+        try:
+            merged = merge_payloads(baseline, local_payload, remote_payload)
+        except (SyncConflict, KeyError, TypeError, ValueError) as error:
+            raise CloudSyncError(f"Conflito de sincronização: {error} Alterações locais continuam pendentes.") from error
+        try:
+            # Validate and stage the combined state atomically BEFORE sending.
+            # The durable base is the remote state read, not the unaccepted PUT.
+            # A crash or ambiguous network failure can therefore be retried
+            # without reapplying a delta, even if SQLite changed during the PUT.
+            self._download_snapshot(connection, dict(remote, payload=merged), expected_revision=local_revision, baseline_payload=remote_payload)
+        except LocalChangesPending:
+            return {"action": "pending", "pending": True}
+        except sqlite3.IntegrityError as error:
+            raise CloudSyncError("Conflito: a fusão viola regras do estoque. As cópias foram preservadas.") from error
+        local_payload, local_revision, _ = self._local_snapshot(connection)
+        snapshot = self._conditional_upload(connection, local_payload, remote)
+        pending = self._finish_sync(connection, local_payload, snapshot, local_revision)
+        return {"action": "downloaded", "snapshot": snapshot, "pending": pending}

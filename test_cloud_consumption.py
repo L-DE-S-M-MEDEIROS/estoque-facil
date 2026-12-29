@@ -11,7 +11,7 @@ from unittest.mock import patch
 import urllib.error
 import urllib.parse
 
-from cloud_sync import CloudSync, CloudSyncError, TABLES
+from cloud_sync import CloudSync, CloudSyncError, TABLES, RemoteSnapshot
 
 
 class FirebaseResponse:
@@ -132,7 +132,7 @@ class CloudConsumptionTests(unittest.TestCase):
     def test_deleted_remote_workspace_is_not_returned_from_cache(self):
         self.prime_cache()
         self.transport.snapshot = None
-        self.assertIsNone(self.cloud.remote_snapshot())
+        self.assertIsNone(self.cloud.remote_snapshot().snapshot)
         self.assertIsNone(self.cloud._remote_cache_snapshot)
 
     def test_returned_snapshot_cannot_mutate_the_cache(self):
@@ -218,7 +218,7 @@ class CloudConsumptionTests(unittest.TestCase):
         self.assertTrue(self.transport.calls[-1][2])
 
     def test_silent_upload_has_no_echo_and_populates_cache_when_etag_is_returned(self):
-        result = self.cloud._upload_payload(self.payload, 5)
+        result = self.cloud._upload_payload(self.payload, RemoteSnapshot(self.snapshot, '"test-etag"'))
         self.assertEqual(result["payload"], self.payload)
         self.assertEqual(self.transport.downloaded_bytes, 0)
         self.assertEqual(self.transport.calls[0], ("PUT", "/workspaces/bolsas-baby.json", True))
@@ -228,27 +228,31 @@ class CloudConsumptionTests(unittest.TestCase):
 
     def test_upload_without_etag_requires_full_read_next_time(self):
         self.transport.etags_enabled = False
-        result = self.cloud._upload_payload(self.payload, 5)
+        result = self.cloud._upload_payload(self.payload, RemoteSnapshot(self.snapshot, '"test-etag"'))
         self.assertIsNone(self.cloud._remote_cache_snapshot)
         self.assertEqual(self.cloud.remote_snapshot(), result)
         self.assertFalse(self.transport.calls[-1][2])
 
-    def test_manual_upload_reads_only_remote_revision_before_silent_write(self):
+    def test_manual_upload_reads_snapshot_and_etag_before_silent_write(self):
         with patch.object(self.cloud, "_local_snapshot", return_value=(self.payload, 8, True)), \
+                patch("cloud_sync.get_sync_state", return_value=(8, 0)), \
+                patch.object(self.cloud, "_baseline", return_value=self.payload), \
+                patch.object(self.cloud, "_is_own_accepted_write", return_value=False), \
+                patch.object(self.cloud, "_conditional_upload", side_effect=lambda conn, payload, remote: self.cloud._upload_payload(payload, remote)), \
                 patch.object(self.cloud, "_finish_sync", return_value=False):
             result = self.cloud.upload(object())
         self.assertEqual(result["revision"], 5)
         self.assertEqual(self.transport.calls, [
-            ("GET", "/workspaces/bolsas-baby/revision.json", False),
+            ("GET", "/workspaces/bolsas-baby.json", False),
             ("PUT", "/workspaces/bolsas-baby.json", True),
         ])
-        self.assertEqual(self.transport.downloaded_bytes, len(b"4"))
+        self.assertGreater(self.transport.downloaded_bytes, 0)
 
     def test_upload_error_invalidates_existing_cache(self):
         self.prime_cache()
         self.transport.fail_next = urllib.error.URLError("offline")
         with self.assertRaises(CloudSyncError):
-            self.cloud._upload_payload(self.payload, 5)
+            self.cloud._upload_payload(self.payload, RemoteSnapshot(self.snapshot, '"test-etag"'))
         self.assertIsNone(self.cloud._remote_cache_snapshot)
 
     def test_rejected_import_invalidates_cache(self):

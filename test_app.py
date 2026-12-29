@@ -1053,7 +1053,8 @@ class SharedCloudSyncTests(unittest.TestCase):
     def test_upload_targets_shared_workspace_for_every_authenticated_user(self):
         payload = self.payload("CARAMELO")
         with patch.object(self.sync, "_request", return_value={"revision": 3, "updated_at": "2026-08-21T15:00:00+00:00"}) as request:
-            self.sync._upload_payload(payload, 3)
+            from cloud_sync import RemoteSnapshot
+            self.sync._upload_payload(payload, RemoteSnapshot({"revision": 2}, '"test-etag"'))
         path = request.call_args.args[0]
         body = request.call_args.kwargs["body"]
         self.assertEqual(path, "/workspaces/bolsas-baby.json?print=silent")
@@ -1075,7 +1076,7 @@ class SharedCloudSyncTests(unittest.TestCase):
                 return b"null"
 
         with patch("cloud_sync.urllib.request.urlopen", return_value=Response()) as urlopen:
-            self.assertIsNone(self.sync.remote_snapshot())
+            self.assertIsNone(self.sync.remote_snapshot().snapshot)
 
         request = urlopen.call_args.args[0]
         self.assertIn("auth=token", request.full_url)
@@ -1098,7 +1099,7 @@ class SharedCloudSyncTests(unittest.TestCase):
         self.settings["cloud_access_token"] = expired
         refreshed = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDAwMDAwMDB9.signature"
         with patch.object(self.sync, "refresh_session", side_effect=lambda: self.settings.update({"cloud_access_token": refreshed})), patch("cloud_sync.urllib.request.urlopen", return_value=Response()) as urlopen:
-            self.assertIsNone(self.sync.remote_snapshot())
+            self.assertIsNone(self.sync.remote_snapshot().snapshot)
         self.assertIn("auth=eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDAwMDAwMDB9.signature", urlopen.call_args.args[0].full_url)
 
     def test_invalid_refresh_token_clears_session_instead_of_repeating_error(self):

@@ -112,11 +112,13 @@ class CloudSyncRemoteCacheTests(unittest.TestCase):
             return None
 
         with patch.object(self.cloud, "_request", side_effect=request):
-            self.cloud._upload_payload(body["payload"], 9)
+            from cloud_sync import RemoteSnapshot
+            self.cloud._upload_payload(body["payload"], RemoteSnapshot({"revision": 8}, '"old"'))
 
         self.assertEqual(calls[0][0], "/workspaces/bolsas-baby.json?print=silent")
         self.assertEqual(calls[0][1]["method"], "PUT")
         self.assertEqual(calls[0][1]["headers"]["X-Firebase-ETag"], "true")
+        self.assertEqual(calls[0][1]["headers"]["If-Match"], '"old"')
 
 
 if __name__ == "__main__":

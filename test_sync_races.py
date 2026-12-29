@@ -24,6 +24,7 @@ class SnapshotTransport:
         self.uploads = []
 
     def request(self, path, method="GET", body=None, **kwargs):
+        kwargs.get("response_headers", {})["etag"] = str((self.snapshot or {}).get("revision", 0))
         if method == "GET":
             response = copy.deepcopy(self.snapshot)
             callback, self.on_get = self.on_get, None
@@ -118,7 +119,7 @@ class DurableMovementSyncTests(unittest.TestCase):
         self.assertEqual(self.db.product(self.product_id)["notes"], "")
         self.assertTrue(has_pending_sync(self.worker))
         retry = self.cloud.synchronize(self.worker)
-        self.assertEqual(retry["action"], "uploaded")
+        self.assertEqual(retry["action"], "downloaded")
         self.assertEqual(self.remote_stock(), 17)
         self.assertFalse(has_pending_sync(self.worker))
 
@@ -161,7 +162,8 @@ class DurableMovementSyncTests(unittest.TestCase):
         self.assertTrue(has_pending_sync(self.worker))
         result = self.cloud.synchronize(self.worker)
 
-        self.assertEqual(result["action"], "uploaded")
+        self.assertEqual(result["action"], "downloaded")
+        self.assertEqual(self.db.product(self.product_id)["notes"], "Alterado em outra máquina")
         self.assertEqual(self.local_stock(), 17)
         self.assertEqual(self.remote_stock(), 17)
         self.assertFalse(has_pending_sync(self.worker))
