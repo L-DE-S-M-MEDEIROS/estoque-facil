@@ -1,5 +1,7 @@
 # Protocolo de sincronização — v1.2.26
 
+Correção na **v1.2.27**: PUTs condicionais não podem usar `print=silent`, `shallow` ou parâmetros de consulta de dados. O envio usa apenas o caminho `.json` e a autenticação, recebendo o JSON de confirmação e o ETag. A sondagem de cache por GET pode continuar usando `print=silent`, pois não envia `If-Match`.
+
 O aplicativo usa snapshots de formato 1 no Firebase Realtime Database. Esta atualização protege os clientes atualizados com compare-and-swap. Ela não habilita, por si só, uma API de operações para site ou agente.
 
 ## Leitura e gravação

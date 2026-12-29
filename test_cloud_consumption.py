@@ -217,13 +217,14 @@ class CloudConsumptionTests(unittest.TestCase):
         self.cloud.remote_snapshot()
         self.assertTrue(self.transport.calls[-1][2])
 
-    def test_silent_upload_has_no_echo_and_populates_cache_when_etag_is_returned(self):
+    def test_conditional_upload_accepts_echo_and_populates_cache_when_etag_is_returned(self):
         result = self.cloud._upload_payload(self.payload, RemoteSnapshot(self.snapshot, '"test-etag"'))
         self.assertEqual(result["payload"], self.payload)
-        self.assertEqual(self.transport.downloaded_bytes, 0)
-        self.assertEqual(self.transport.calls[0], ("PUT", "/workspaces/bolsas-baby.json", True))
+        received_bytes = self.transport.downloaded_bytes
+        self.assertGreater(received_bytes, 0)
+        self.assertEqual(self.transport.calls[0], ("PUT", "/workspaces/bolsas-baby.json", False))
         self.assertEqual(self.cloud.remote_snapshot(), result)
-        self.assertEqual(self.transport.downloaded_bytes, 0)
+        self.assertEqual(self.transport.downloaded_bytes, received_bytes)
         self.assertTrue(self.transport.calls[-1][2])
 
     def test_upload_without_etag_requires_full_read_next_time(self):
@@ -233,7 +234,7 @@ class CloudConsumptionTests(unittest.TestCase):
         self.assertEqual(self.cloud.remote_snapshot(), result)
         self.assertFalse(self.transport.calls[-1][2])
 
-    def test_manual_upload_reads_snapshot_and_etag_before_silent_write(self):
+    def test_manual_upload_reads_snapshot_and_etag_before_conditional_write(self):
         with patch.object(self.cloud, "_local_snapshot", return_value=(self.payload, 8, True)), \
                 patch("cloud_sync.get_sync_state", return_value=(8, 0)), \
                 patch.object(self.cloud, "_baseline", return_value=self.payload), \
@@ -244,7 +245,7 @@ class CloudConsumptionTests(unittest.TestCase):
         self.assertEqual(result["revision"], 5)
         self.assertEqual(self.transport.calls, [
             ("GET", "/workspaces/bolsas-baby.json", False),
-            ("PUT", "/workspaces/bolsas-baby.json", True),
+            ("PUT", "/workspaces/bolsas-baby.json", False),
         ])
         self.assertGreater(self.transport.downloaded_bytes, 0)
 

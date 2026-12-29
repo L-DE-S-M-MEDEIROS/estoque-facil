@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
+import urllib.parse
 
 import app
 from cloud_sync import CloudSync, CloudSyncError, RevisionConflict
@@ -36,6 +37,9 @@ class ConditionalFirebase:
         assert "/workspaces/conditional-sync-test.json" in request.full_url
         headers = {key.lower(): value for key, value in request.header_items()}
         self.calls.append((request.method, headers, json.loads(request.data) if request.data else None))
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)
+        if ("if-match" in headers or "if-none-match" in headers) and any(key != "auth" for key in query):
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"Mixing shallow, querying parameters or print=silent and if-match or if-none-match requests is not supported"}'))
         if request.method == "PUT":
             callback, self.before_put = self.before_put, None
             if callback:
@@ -93,6 +97,18 @@ class ConditionalSyncTests(unittest.TestCase):
         self.assertEqual(put[2]["revision"], old_revision + 1)
         self.assertEqual(self.ca._remote_cache_etag, self.server.etag)
         self.assertFalse(has_pending_sync(self.a.db))
+
+    def test_firebase_rejects_silent_conditional_put_without_acknowledging(self):
+        self.sale(self.a)
+        remote = self.ca.remote_snapshot()
+        before = copy.deepcopy(self.server.snapshot)
+        with self.assertRaisesRegex(CloudSyncError, "Mixing"):
+            self.ca._request("/workspaces/conditional-sync-test.json?print=silent", method="PUT", body=before, authenticated=True, headers={"If-Match": remote.etag})
+        self.assertTrue(has_pending_sync(self.a.db))
+        self.assertEqual(self.server.snapshot, before)
+        self.ca.synchronize(self.a.db)
+        self.assertFalse(has_pending_sync(self.a.db))
+        self.assertEqual(self.a.stock(self.pid), 17)
 
     def test_two_clients_same_revision_rebase_after_412(self):
         self.sale(self.a)

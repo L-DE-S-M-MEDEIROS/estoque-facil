@@ -426,7 +426,9 @@ class CloudSync:
         response_headers: dict[str, str] = {}
         try:
             result = self._request(
-                f"/workspaces/{SHARED_WORKSPACE_KEY}.json?print=silent",
+                # Conditional Firebase requests reject print=silent (HTTP 400).
+                # Keep the JSON acknowledgement and returned ETag instead.
+                f"/workspaces/{SHARED_WORKSPACE_KEY}.json",
                 method="PUT",
                 body=snapshot,
                 authenticated=True,

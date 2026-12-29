@@ -99,7 +99,7 @@ class CloudSyncRemoteCacheTests(unittest.TestCase):
             "/workspaces/bolsas-baby.json",
         ])
 
-    def test_upload_uses_silent_response_and_can_seed_cache(self):
+    def test_conditional_upload_has_no_print_parameter_and_can_seed_cache(self):
         body = snapshot()
         body["payload"] = {"format": 1, "tables": {}}
         calls = []
@@ -115,7 +115,7 @@ class CloudSyncRemoteCacheTests(unittest.TestCase):
             from cloud_sync import RemoteSnapshot
             self.cloud._upload_payload(body["payload"], RemoteSnapshot({"revision": 8}, '"old"'))
 
-        self.assertEqual(calls[0][0], "/workspaces/bolsas-baby.json?print=silent")
+        self.assertEqual(calls[0][0], "/workspaces/bolsas-baby.json")
         self.assertEqual(calls[0][1]["method"], "PUT")
         self.assertEqual(calls[0][1]["headers"]["X-Firebase-ETag"], "true")
         self.assertEqual(calls[0][1]["headers"]["If-Match"], '"old"')
