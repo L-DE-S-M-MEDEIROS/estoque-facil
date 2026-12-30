@@ -6,6 +6,8 @@ Aplicativo desktop nativo para Windows, desenvolvido em Python com Tkinter e SQL
 
 Desde a **v1.2.26**, todos os envios usam `If-Match` com o ETag do retrato lido. Gravações concorrentes geram nova leitura e até três tentativas de fusão; conflitos ambíguos ficam pendentes sem sobrescrever as cópias. Atualize todos os computadores antes de liberar escrita de outros clientes. Consulte [o protocolo para integração web](SINCRONIZACAO_PARA_WEB.md).
 
+Na **v1.2.28**, a comparação reconhece campos nulos omitidos pelo Firebase, nós vazios, números equivalentes e ordem dos registros. Isso evita conflitos falsos e reimportações contínuas do mesmo estoque. Contagens históricas compartilhadas também deixam de bloquear movimentações posteriores independentes; contagens realmente concorrentes continuam preservadas para revisão.
+
 Na página **Configurações**, use o cartão **Firebase — estoque online compartilhado** para criar ou entrar na conta autorizada. Produtos, movimentações, cadastros e fotos são sincronizados automaticamente no projeto separado `Estoque Bolsas Baby` (`estoque-bolsas-baby`).
 
 - O SQLite local é apenas um cache operacional; o Firebase Realtime Database é a fonte central para operar em qualquer computador.

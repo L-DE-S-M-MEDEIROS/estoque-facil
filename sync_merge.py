@@ -2,12 +2,52 @@
 from __future__ import annotations
 
 import copy
+import math
 
 from database_utils import INVENTORY_TABLES
 
 
 class SyncConflict(RuntimeError):
     pass
+
+
+def firebase_value(value):
+    """Canonical REST value: Firebase removes null/empty nodes, not zero/false."""
+    if isinstance(value, dict):
+        values = {key: firebase_value(item) for key, item in value.items()}
+        return {key: item for key, item in values.items() if item is not None} or None
+    if isinstance(value, list):
+        return [firebase_value(item) for item in value] or None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SyncConflict("Valor numérico inválido no estoque.")
+        return int(value) if value.is_integer() else value
+    return value
+
+
+def canonical_payload(payload):
+    """Normalize representation only; never drop a record or a stock change."""
+    result = copy.deepcopy(payload)
+    result.pop("exported_at", None)
+    for table, rows in (result.get("tables") or {}).items():
+        if isinstance(rows, list):
+            rows.sort(key=lambda row: (row["mapping_id"], row["product_id"]) if table == "sku_mapping_products" else (row["id"],))
+    photos = result.get("photos") or []
+    if isinstance(photos, dict):
+        photos = [{"name": key, "data": value} for key, value in photos.items()]
+    result["photos"] = sorted(photos, key=lambda photo: photo["name"])
+    return firebase_value(result)
+
+
+def comparable_row(table, row):
+    if row is None:
+        return None
+    result = dict(row)
+    if table == "movements":
+        result.pop("resulting_stock", None)
+        if result.get("type") in ("ajuste", "inventario") and result.get("informed_quantity") is not None:
+            result.pop("quantity", None)  # derived from the target and preceding balance
+    return firebase_value(result)
 
 
 def merge_payloads(base: dict, local: dict, remote: dict) -> dict:
@@ -38,9 +78,10 @@ def merge_payloads(base: dict, local: dict, remote: dict) -> dict:
             before, ours, theirs = b.get(key), l.get(key), r.get(key)
             if before is None and ours is not None and theirs is not None:
                 raise SyncConflict(f"Novos registros com o mesmo ID em {table} ({key}).")
-            if ours == before:
+            old_value, our_value, their_value = (comparable_row(table, row) for row in (before, ours, theirs))
+            if our_value == old_value:
                 chosen = theirs
-            elif theirs == before or ours == theirs:
+            elif their_value == old_value or our_value == their_value:
                 chosen = ours
             else:
                 raise SyncConflict(f"Alterações simultâneas em {table} ({key}).")
@@ -48,14 +89,21 @@ def merge_payloads(base: dict, local: dict, remote: dict) -> dict:
                 merged[key] = copy.deepcopy(chosen)
         result["tables"][table] = [merged[key] for key in sorted(merged)]
 
-    # Recalculation/absolute counts are not additive. If both clients changed
-    # a product's timeline, an absolute count needs human review.
+    # Compare stock intent by ID, not list order, missing null fields or
+    # recalculated balances. Common historical counts do not make later sales
+    # conflict; concurrent absolute counts or changes before them need review.
     movements = [p.get("tables", {}).get("movements", []) for p in (base, local, remote)]
     products = {row["product_id"] for rows in movements for row in rows}
     for product in products:
         timelines = [[row for row in rows if row["product_id"] == product] for rows in movements]
-        if timelines[0] != timelines[1] and timelines[0] != timelines[2]:
-            if any(row["type"] in ("ajuste", "inventario") for rows in timelines for row in rows):
+        stock_fields = {"id", "product_id", "type", "quantity", "informed_quantity", "movement_date", "created_at"}
+        indexes = [{row["id"]: comparable_row("movements", {key: value for key, value in row.items() if key in stock_fields}) for row in rows} for rows in timelines]
+        changes = [{key for key in indexes[0].keys() | side.keys() if indexes[0].get(key) != side.get(key)} for side in indexes[1:]]
+        if changes[0] and changes[1]:
+            changed_rows = [row for side, keys in zip(indexes[1:], changes) for key in keys for row in (indexes[0].get(key), side.get(key)) if row]
+            absolute = [row for rows in indexes for row in rows.values() if row["type"] in ("ajuste", "inventario")]
+            order = lambda row: (row["movement_date"], row["created_at"], row["id"])
+            if any(row["type"] in ("ajuste", "inventario") for row in changed_rows) or (absolute and min(map(order, changed_rows)) <= max(map(order, absolute))):
                 raise SyncConflict(f"Contagem e movimentações simultâneas no produto {product}.")
 
     # derived balances must follow the same timeline as Database._recalculate_product

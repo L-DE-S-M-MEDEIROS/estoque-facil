@@ -13,7 +13,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from sync_merge import SyncConflict, merge_payloads
+from sync_merge import SyncConflict, canonical_payload, merge_payloads
 
 from database_utils import (
     INVENTORY_TABLES, acknowledge_sync, database_integrity_errors,
@@ -350,8 +350,7 @@ class CloudSync:
 
     @staticmethod
     def payload_fingerprint(payload: dict) -> str:
-        stable = dict(payload)
-        stable.pop("exported_at", None)
+        stable = canonical_payload(payload)
         serialized = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 

@@ -2,6 +2,8 @@
 
 Correção na **v1.2.27**: PUTs condicionais não podem usar `print=silent`, `shallow` ou parâmetros de consulta de dados. O envio usa apenas o caminho `.json` e a autenticação, recebendo o JSON de confirmação e o ETag. A sondagem de cache por GET pode continuar usando `print=silent`, pois não envia `If-Match`.
 
+Correção na **v1.2.28**: fingerprints e fusão comparam valores equivalentes na representação do Firebase. Campos nulos/ausentes, nós vazios omitidos, ordem dos registros e números como `0`/`0.0` não representam mudanças no estoque. Zero, falso e texto vazio continuam sendo valores presentes. Isso evita conflitos falsos e downloads repetidos de um estoque inalterado. Linhas temporais são comparadas por ID e pela intenção da movimentação, ignorando saldos derivados. Contagens antigas compartilhadas não bloqueiam novas entradas/saídas posteriores; contagens realmente concorrentes continuam protegidas.
+
 O aplicativo usa snapshots de formato 1 no Firebase Realtime Database. Esta atualização protege os clientes atualizados com compare-and-swap. Ela não habilita, por si só, uma API de operações para site ou agente.
 
 ## Leitura e gravação
